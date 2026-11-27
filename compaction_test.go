@@ -229,11 +229,26 @@ func TestCompaction_DoesNotChangeReportsOEEOrBaselines(t *testing.T) {
 	if len(histBefore) == 0 || len(histBefore) > historyTargetPoints+2 || len(histAfter) > historyTargetPoints+2 {
 		t.Errorf("history points before/after = %d/%d, want bounded near %d", len(histBefore), len(histAfter), historyTargetPoints)
 	}
-	for i := range histBefore {
-		if i < len(histAfter) && (histBefore[i].Temperature != histAfter[i].Temperature || histBefore[i].Output != histAfter[i].Output) {
-			t.Errorf("history point %d changed", i)
+	// History's window slides with the clock between the two calls, so match
+	// points by timestamp and leave out the first few at the moving edge.
+	afterByTime := make(map[time.Time]MetricHistoryPoint, len(histAfter))
+	for _, p := range histAfter {
+		afterByTime[p.Timestamp] = p
+	}
+	matched := 0
+	for i, b := range histBefore {
+		a, ok := afterByTime[b.Timestamp]
+		if !ok {
+			continue
+		}
+		matched++
+		if i >= 3 && (a.Temperature != b.Temperature || a.Output != b.Output || a.Load != b.Load || a.Vibration != b.Vibration) {
+			t.Errorf("history point at %v changed: %+v -> %+v", b.Timestamp, b, a)
 			break
 		}
+	}
+	if matched < len(histBefore)*95/100 {
+		t.Errorf("only %d of %d history points survived compaction", matched, len(histBefore))
 	}
 	if repAfter.Summary.TotalOutput == 0 {
 		t.Error("the test data produced nothing — the comparison proves nothing")

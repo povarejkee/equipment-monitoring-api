@@ -28,8 +28,9 @@ type Store struct {
 	rngMu sync.Mutex
 	// notifier, if set, is told about alerts Tick() created — only after
 	// the transaction that persisted them has committed.
-	notifier  AlertNotifier
-	anomalies *anomalyDetector
+	notifier   AlertNotifier
+	anomalies  *anomalyDetector
+	escalation escalationConfig
 }
 
 // SetNotifier wires an outbound alert channel (e.g. Telegram).
@@ -37,9 +38,10 @@ func (s *Store) SetNotifier(n AlertNotifier) { s.notifier = n }
 
 func NewStore(pool *pgxpool.Pool) *Store {
 	return &Store{
-		pool:      pool,
-		rng:       rand.New(rand.NewSource(time.Now().UnixNano())),
-		anomalies: newAnomalyDetector(defaultAnomalyConfig),
+		pool:       pool,
+		rng:        rand.New(rand.NewSource(time.Now().UnixNano())),
+		anomalies:  newAnomalyDetector(defaultAnomalyConfig),
+		escalation: defaultEscalationConfig(),
 	}
 }
 

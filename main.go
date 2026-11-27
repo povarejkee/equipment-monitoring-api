@@ -38,6 +38,7 @@ func main() {
 	srv := NewServer(store, auth, hub)
 	loginLimiter := newIPRateLimiter(5, time.Minute)
 	store.SetNotifier(srv.telegram)
+	store.SetEscalation(escalationFromEnv())
 	if srv.telegram.Enabled() {
 		logger.Info("telegram notifications enabled", "minSeverity", srv.telegram.Status().MinSeverity)
 	}
@@ -51,6 +52,13 @@ func main() {
 	defer cancelBg()
 
 	go srv.telegram.Run(bgCtx)
+
+	// Critical alerts nobody acknowledges are re-sent to Telegram.
+	escalationDone := make(chan struct{})
+	go func() {
+		defer close(escalationDone)
+		store.RunEscalationLoop(bgCtx)
+	}()
 
 	// Raw samples older than 48 h are folded into 5-minute buckets hourly.
 	compactionDone := make(chan struct{})
@@ -229,7 +237,7 @@ func main() {
 	// Let a Tick()/maintenance pass that was already running finish its
 	// transaction rather than having it torn down by pool.Close() (the
 	// deferred call at the top of main) the instant this function returns.
-	for _, done := range []chan struct{}{tickerDone, maintenanceDone, baselineDone, compactionDone} {
+	for _, done := range []chan struct{}{tickerDone, maintenanceDone, baselineDone, compactionDone, escalationDone} {
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):

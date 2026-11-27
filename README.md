@@ -41,7 +41,8 @@ Env vars:
   `TELEGRAM_MIN_SEVERITY` = `critical` (default) | `warning` | `info`;
   `TELEGRAM_API_BASE` overrides `https://api.telegram.org`;
   `TELEGRAM_NOTIFY_ANOMALIES=false` stops anomaly alerts being sent when the
-  minimum severity is `critical` (they are sent by default).
+  minimum severity is `critical` (they are sent by default);
+  `ALERT_ESCALATION_MINUTES` (default `15`, `0` = off) — see Escalation.
 
 ## Database
 
@@ -257,6 +258,19 @@ insert fails the user's action stands and the failure is logged. Kept for
 `GET /api/audit` (admin) filters by `action` (exact, or a category such as
 `machine`), `actor_id`, `target_id`, `from`/`to`; paginated, total in
 `X-Total-Count`.
+
+## Escalation of unacknowledged critical alerts
+
+A Telegram message is sent once, when the alert is created. A **critical**
+alert still unacknowledged after `ALERT_ESCALATION_MINUTES` (15) is sent
+again as "НЕ ПОДТВЕРЖДЕНО уже N мин (повтор 1 из 3)", then every hour, up to
+3 re-sends. Acknowledging it in the web UI stops the chain. Not escalated:
+non-critical alerts, alerts on a machine that is stopped (in maintenance or
+offline — someone is clearly on it), alerts older than 24 h (so enabling
+Telegram late doesn't replay history), and nothing at all while Telegram
+isn't configured (the re-sends aren't used up). A re-send is claimed with one
+`UPDATE … RETURNING` over `FOR UPDATE SKIP LOCKED`, so two instances never both
+send it.
 
 ## Logging
 

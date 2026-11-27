@@ -38,11 +38,14 @@ const (
 // TelegramStatus is what the settings page shows an admin. It never
 // contains the bot token or chat id.
 type TelegramStatus struct {
-	Enabled         bool       `json:"enabled"`
-	MinSeverity     string     `json:"minSeverity"`
-	NotifyAnomalies bool       `json:"notifyAnomalies"`
-	LastSentAt      *time.Time `json:"lastSentAt,omitempty"`
-	LastError       string     `json:"lastError,omitempty"`
+	Enabled         bool   `json:"enabled"`
+	MinSeverity     string `json:"minSeverity"`
+	NotifyAnomalies bool   `json:"notifyAnomalies"`
+	// EscalationMinutes is when an unacknowledged critical alert is sent
+	// again (0 = off); filled in by the handler, which knows the store.
+	EscalationMinutes int        `json:"escalationMinutes"`
+	LastSentAt        *time.Time `json:"lastSentAt,omitempty"`
+	LastError         string     `json:"lastError,omitempty"`
 }
 
 // TelegramNotifier pushes alerts to a Telegram chat. Configured entirely
@@ -291,8 +294,14 @@ func formatTelegramAlert(a Alert) string {
 
 // ── HTTP handlers (admin only) ───────────────────────────────────────
 
+func (s *Server) telegramStatus() TelegramStatus {
+	st := s.telegram.Status()
+	st.EscalationMinutes = int(s.store.escalation.after.Minutes())
+	return st
+}
+
 func (s *Server) handleTelegramStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.telegram.Status())
+	writeJSON(w, http.StatusOK, s.telegramStatus())
 }
 
 func (s *Server) handleTelegramTest(w http.ResponseWriter, r *http.Request) {
@@ -306,5 +315,5 @@ func (s *Server) handleTelegramTest(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "Не удалось отправить сообщение: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, s.telegram.Status())
+	writeJSON(w, http.StatusOK, s.telegramStatus())
 }
