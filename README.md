@@ -150,16 +150,30 @@ acknowledging it lets a still-out-of-range value alert again next tick.
 remain seed-only — those need a different signal than a threshold
 crossing.
 
-## Maintenance
+## Maintenance and history compaction
 
-A daily background loop (`main.go`) runs two cleanup jobs (also once at
-startup, not after a full day's wait):
-- `Store.PruneMetricHistory` — deletes rows older than 35 days.
-  `Tick()` inserts one row per active machine every 4s with no
-  retention otherwise, which is ~500MB/month — Render's free Postgres
-  plan is capped at 1GB.
-- `AuthManager.PruneExpiredSessions` — deletes sessions past `expires_at`
-  that nobody looked up again to trigger the on-read eviction.
+Raw metric samples arrive every 4 s per machine (~270k rows/day for 12
+machines) — enough to fill Render's free 1 GB Postgres in weeks.
+
+- **Compaction (hourly, and once at startup)** — `Store.CompactMetricHistory`
+  folds raw `metric_history` rows older than 48 h into 5-minute buckets in
+  `metric_history_5m`, keeping each bucket's `SUM` and `COUNT`, so averages,
+  production totals, OEE and anomaly baselines come out the same as from
+  raw rows. Each slice is one `DELETE … RETURNING` feeding an
+  `INSERT … ON CONFLICT` statement (atomic, idempotent, safe to run
+  concurrently), and large backlogs are done 6 h at a time. A bucket cut by
+  the cutoff is completed on a later run.
+- **Reads** go through the `metric_samples` view, which presents raw and
+  compacted rows as one stream of weighted samples. `GET
+  /api/machines/{id}/history` now returns ≤ ~720 averaged points however
+  long the range (bucket width grows with the range; never splits a 5-minute
+  bucket), and serves ranges up to 400 days.
+- **Retention (daily)** — `PruneMetricHistory` deletes compacted buckets
+  older than 400 days and, as a safety net if compaction has been failing,
+  raw rows older than 35 days; `PruneAuditLog` and
+  `AuthManager.PruneExpiredSessions` clean the rest.
+
+Anomaly baselines are recomputed every 15 minutes (see Alerts).
 
 ## Reliability
 

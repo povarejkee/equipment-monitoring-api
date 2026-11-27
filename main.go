@@ -52,6 +52,13 @@ func main() {
 
 	go srv.telegram.Run(bgCtx)
 
+	// Raw samples older than 48 h are folded into 5-minute buckets hourly.
+	compactionDone := make(chan struct{})
+	go func() {
+		defer close(compactionDone)
+		store.RunCompactionLoop(bgCtx)
+	}()
+
 	// Anomaly baselines are learned from history off the 4-second path.
 	baselineDone := make(chan struct{})
 	go func() {
@@ -222,7 +229,7 @@ func main() {
 	// Let a Tick()/maintenance pass that was already running finish its
 	// transaction rather than having it torn down by pool.Close() (the
 	// deferred call at the top of main) the instant this function returns.
-	for _, done := range []chan struct{}{tickerDone, maintenanceDone, baselineDone} {
+	for _, done := range []chan struct{}{tickerDone, maintenanceDone, baselineDone, compactionDone} {
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):

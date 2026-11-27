@@ -406,31 +406,44 @@ func (s *Store) checkMaintenanceDueAlert(ctx context.Context, tx pgx.Tx, m *Mach
 
 // ── History ──────────────────────────────────────────────────────────
 
-// metricHistoryRetention bounds how long raw metric_history rows are kept.
-// Tick() inserts one row per active machine every 4s — at 10 active
-// machines that's ~216,000 rows/day, ~500MB/month. Render's free Postgres
-// plan caps out at 1GB, so without a retention policy the table alone
-// would exhaust it in roughly two months. 35 days (a little past the 30
-// days most reports/history views actually query) caps growth at a
-// steady-state size instead of letting it grow forever.
+// metricHistoryRetention is the safety net for raw rows: normally
+// CompactMetricHistory folds them into 5-minute buckets after rawRetention
+// (48 h) long before this, so it only matters if compaction has been failing
+// for a month. Compacted buckets are kept for rollupRetention.
 const metricHistoryRetention = 35 * 24 * time.Hour
 
-// PruneMetricHistory deletes metric_history rows older than the retention
-// window. Intended to run periodically (see main.go), not on every tick —
-// pruning is a maintenance operation, not part of the hot path.
+// PruneMetricHistory deletes raw rows older than metricHistoryRetention and
+// compacted buckets older than rollupRetention. Intended to run
+// periodically (see main.go), not on every tick.
 func (s *Store) PruneMetricHistory(ctx context.Context) (int64, error) {
-	cutoff := time.Now().Add(-metricHistoryRetention)
-	tag, err := s.pool.Exec(ctx, `DELETE FROM metric_history WHERE timestamp < $1`, cutoff)
+	tag, err := s.pool.Exec(ctx, `DELETE FROM metric_history WHERE timestamp < $1`, time.Now().Add(-metricHistoryRetention))
 	if err != nil {
 		return 0, fmt.Errorf("prune metric_history: %w", err)
 	}
-	return tag.RowsAffected(), nil
+	n := tag.RowsAffected()
+	tag, err = s.pool.Exec(ctx, `DELETE FROM metric_history_5m WHERE bucket_start < $1`, time.Now().Add(-rollupRetention))
+	if err != nil {
+		return n, fmt.Errorf("prune metric_history_5m: %w", err)
+	}
+	return n + tag.RowsAffected(), nil
 }
 
+// History returns the machine's metrics for the last `hours` hours as
+// averages per time bucket (see historyStep), read through metric_samples
+// so ranges reaching past the raw-retention window still work. The number
+// of points is bounded (~720) however long the range.
 func (s *Store) History(machineID string, hours int) ([]MetricHistoryPoint, error) {
+	if hours > maxHistoryHours {
+		hours = maxHistoryHours
+	}
 	cutoff := time.Now().Add(-time.Duration(hours) * time.Hour)
-	rows, err := s.pool.Query(context.Background(), `SELECT timestamp, temperature, load, output, vibration, power_consumption
-		FROM metric_history WHERE machine_id=$1 AND timestamp >= $2 ORDER BY timestamp ASC`, machineID, cutoff)
+	step := historyStep(hours)
+	rows, err := s.pool.Query(context.Background(), `
+		SELECT to_timestamp(floor(extract(epoch FROM "timestamp") / $3) * $3),
+			SUM(temp_sum) / SUM(samples), SUM(load_sum) / SUM(samples), SUM(output_sum) / SUM(samples),
+			SUM(vib_sum) / SUM(samples), SUM(power_sum) / SUM(samples)
+		FROM metric_samples WHERE machine_id=$1 AND "timestamp" >= $2
+		GROUP BY 1 ORDER BY 1 ASC`, machineID, cutoff, step)
 	if err != nil {
 		return nil, fmt.Errorf("query history for %s: %w", machineID, err)
 	}
@@ -442,6 +455,8 @@ func (s *Store) History(machineID string, hours int) ([]MetricHistoryPoint, erro
 		if err := rows.Scan(&p.Timestamp, &p.Temperature, &p.Load, &p.Output, &p.Vibration, &p.PowerConsumption); err != nil {
 			return nil, fmt.Errorf("scan history point: %w", err)
 		}
+		p.Temperature, p.Load, p.Output = round1(p.Temperature), round1(p.Load), round1(p.Output)
+		p.Vibration, p.PowerConsumption = round1(p.Vibration), round1(p.PowerConsumption)
 		out = append(out, p)
 	}
 	return out, rows.Err()
