@@ -28,7 +28,8 @@ type Store struct {
 	rngMu sync.Mutex
 	// notifier, if set, is told about alerts Tick() created — only after
 	// the transaction that persisted them has committed.
-	notifier AlertNotifier
+	notifier  AlertNotifier
+	anomalies *anomalyDetector
 }
 
 // SetNotifier wires an outbound alert channel (e.g. Telegram).
@@ -36,8 +37,9 @@ func (s *Store) SetNotifier(n AlertNotifier) { s.notifier = n }
 
 func NewStore(pool *pgxpool.Pool) *Store {
 	return &Store{
-		pool: pool,
-		rng:  rand.New(rand.NewSource(time.Now().UnixNano())),
+		pool:      pool,
+		rng:       rand.New(rand.NewSource(time.Now().UnixNano())),
+		anomalies: newAnomalyDetector(defaultAnomalyConfig),
 	}
 }
 
@@ -140,6 +142,7 @@ func (s *Store) Tick() ([]*Machine, error) {
 	var created []Alert
 	for _, m := range machines {
 		if m.Status == StatusOffline || m.Status == StatusMaintenance {
+			s.anomalies.forget(m.ID)
 			continue
 		}
 		m.Metrics.Temperature = fluctuate(s.rng, m.Metrics.Temperature, 0.5, 20, 98)
@@ -212,6 +215,7 @@ func (s *Store) Tick() ([]*Machine, error) {
 
 		created = append(created, s.checkThresholdAlerts(ctx, tx, m, thresholds)...)
 		created = append(created, s.checkMaintenanceDueAlert(ctx, tx, m)...)
+		created = append(created, s.checkAnomalyAlerts(ctx, tx, m, now)...)
 	}
 
 	if err := tx.Commit(ctx); err != nil {

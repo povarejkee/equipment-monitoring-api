@@ -20,6 +20,14 @@ type AlertNotifier interface {
 	Notify(a Alert)
 }
 
+// maxAnomalyMessagesPerHour caps anomaly notifications that are only being
+// sent because TELEGRAM_NOTIFY_ANOMALIES is on (i.e. below the severity
+// minimum). Anomalies are early, softer signals; when many machines
+// diverge from their baselines at once (a fresh deploy, a plant-wide
+// change) a message per machine would bury the chat and, with it, the real
+// critical alerts. Criticals are never limited.
+const maxAnomalyMessagesPerHour = 10
+
 const (
 	defaultTelegramBaseURL = "https://api.telegram.org"
 	telegramQueueSize      = 64
@@ -30,10 +38,11 @@ const (
 // TelegramStatus is what the settings page shows an admin. It never
 // contains the bot token or chat id.
 type TelegramStatus struct {
-	Enabled     bool       `json:"enabled"`
-	MinSeverity string     `json:"minSeverity"`
-	LastSentAt  *time.Time `json:"lastSentAt,omitempty"`
-	LastError   string     `json:"lastError,omitempty"`
+	Enabled         bool       `json:"enabled"`
+	MinSeverity     string     `json:"minSeverity"`
+	NotifyAnomalies bool       `json:"notifyAnomalies"`
+	LastSentAt      *time.Time `json:"lastSentAt,omitempty"`
+	LastError       string     `json:"lastError,omitempty"`
 }
 
 // TelegramNotifier pushes alerts to a Telegram chat. Configured entirely
@@ -47,11 +56,17 @@ type TelegramNotifier struct {
 	chatID      string
 	baseURL     string
 	minSeverity AlertSeverity
-	client      *http.Client
+	// notifyAnomalies sends anomaly_detected alerts (raised as warnings)
+	// even when minSeverity is critical — an anomaly is the early warning
+	// we'd otherwise only see in the web UI.
+	notifyAnomalies bool
+	client          *http.Client
 	// retryDelay is the base backoff between attempts (doubles each time).
 	retryDelay time.Duration
 
 	queue chan Alert
+
+	anomalySent []time.Time // send times within the last hour, guarded by mu
 
 	mu       sync.Mutex
 	lastSent *time.Time
@@ -60,13 +75,14 @@ type TelegramNotifier struct {
 
 func NewTelegramNotifierFromEnv() *TelegramNotifier {
 	n := &TelegramNotifier{
-		token:       strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
-		chatID:      strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")),
-		baseURL:     defaultTelegramBaseURL,
-		minSeverity: SeverityCritical,
-		client:      &http.Client{Timeout: 10 * time.Second},
-		retryDelay:  time.Second,
-		queue:       make(chan Alert, telegramQueueSize),
+		token:           strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
+		chatID:          strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")),
+		baseURL:         defaultTelegramBaseURL,
+		minSeverity:     SeverityCritical,
+		notifyAnomalies: !strings.EqualFold(strings.TrimSpace(os.Getenv("TELEGRAM_NOTIFY_ANOMALIES")), "false"),
+		client:          &http.Client{Timeout: 10 * time.Second},
+		retryDelay:      time.Second,
+		queue:           make(chan Alert, telegramQueueSize),
 	}
 	if v := strings.TrimSpace(os.Getenv("TELEGRAM_API_BASE")); v != "" {
 		n.baseURL = strings.TrimRight(v, "/")
@@ -100,14 +116,44 @@ func severityRank(s AlertSeverity) int {
 // alert is dropped with a log line — the alert itself is still in the DB
 // and the web UI.
 func (n *TelegramNotifier) Notify(a Alert) {
-	if !n.Enabled() || severityRank(a.Severity) < severityRank(n.minSeverity) {
+	if !n.Enabled() {
 		return
+	}
+	severe := severityRank(a.Severity) >= severityRank(n.minSeverity)
+	if !severe {
+		if !(n.notifyAnomalies && a.Type == AlertAnomalyDetected) {
+			return
+		}
+		if !n.allowAnomaly(time.Now()) {
+			logger.Warn("telegram anomaly limit reached, not sending", "alertId", a.ID, "limitPerHour", maxAnomalyMessagesPerHour)
+			return
+		}
 	}
 	select {
 	case n.queue <- a:
 	default:
 		logger.Warn("telegram queue full, dropping notification", "alertId", a.ID)
 	}
+}
+
+// allowAnomaly records a send and reports whether it is within the hourly
+// anomaly budget.
+func (n *TelegramNotifier) allowAnomaly(now time.Time) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	cutoff := now.Add(-time.Hour)
+	kept := n.anomalySent[:0]
+	for _, t := range n.anomalySent {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	n.anomalySent = kept
+	if len(kept) >= maxAnomalyMessagesPerHour {
+		return false
+	}
+	n.anomalySent = append(n.anomalySent, now)
+	return true
 }
 
 // Run delivers queued alerts until ctx is cancelled.
@@ -140,7 +186,7 @@ var errTelegramDisabled = errors.New("telegram notifications are not configured"
 func (n *TelegramNotifier) Status() TelegramStatus {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	st := TelegramStatus{Enabled: n.Enabled(), MinSeverity: string(n.minSeverity), LastError: n.lastErr}
+	st := TelegramStatus{Enabled: n.Enabled(), MinSeverity: string(n.minSeverity), NotifyAnomalies: n.notifyAnomalies, LastError: n.lastErr}
 	if n.lastSent != nil {
 		t := *n.lastSent
 		st.LastSentAt = &t
@@ -234,6 +280,9 @@ func (n *TelegramNotifier) scrub(err error) error {
 
 func formatTelegramAlert(a Alert) string {
 	label := map[AlertSeverity]string{SeverityCritical: "КРИТИЧНО", SeverityWarning: "Предупреждение", SeverityInfo: "Информация"}[a.Severity]
+	if a.Type == AlertAnomalyDetected {
+		label = "Аномалия"
+	}
 	if label == "" {
 		label = string(a.Severity)
 	}

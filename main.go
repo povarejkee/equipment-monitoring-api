@@ -52,6 +52,13 @@ func main() {
 
 	go srv.telegram.Run(bgCtx)
 
+	// Anomaly baselines are learned from history off the 4-second path.
+	baselineDone := make(chan struct{})
+	go func() {
+		defer close(baselineDone)
+		store.RunBaselineLoop(bgCtx)
+	}()
+
 	// Real-time loop: advance metrics every 4s and push to WS clients. A
 	// DB blip must not broadcast an empty/nil payload — that would
 	// overwrite every connected client's good data with nothing — so a
@@ -209,7 +216,7 @@ func main() {
 	// Let a Tick()/maintenance pass that was already running finish its
 	// transaction rather than having it torn down by pool.Close() (the
 	// deferred call at the top of main) the instant this function returns.
-	for _, done := range []chan struct{}{tickerDone, maintenanceDone} {
+	for _, done := range []chan struct{}{tickerDone, maintenanceDone, baselineDone} {
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):

@@ -39,7 +39,9 @@ Env vars:
 - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` — enable Telegram alert
   notifications (see [Telegram notifications](#telegram-notifications));
   `TELEGRAM_MIN_SEVERITY` = `critical` (default) | `warning` | `info`;
-  `TELEGRAM_API_BASE` overrides `https://api.telegram.org`.
+  `TELEGRAM_API_BASE` overrides `https://api.telegram.org`;
+  `TELEGRAM_NOTIFY_ANOMALIES=false` stops anomaly alerts being sent when the
+  minimum severity is `critical` (they are sent by default).
 
 ## Database
 
