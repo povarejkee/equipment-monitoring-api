@@ -226,6 +226,24 @@ shows status; `POST /api/notifications/telegram/test` sends a test message.
 A critical crossing is raised even while an older *warning* on the same
 metric is still unacknowledged.
 
+## Audit log
+
+`audit_log` records who did what: machine status / maintenance date /
+rated output, threshold changes, user create/update/delete, scrap
+add/delete, alert acknowledgements (single and all) and sign-ins
+(successes, failures — with the email tried, never the password — and
+sign-outs). Each entry keeps the actor, target and IP, plus before/after
+values for changes; a no-op save is not recorded, and a password change is
+noted as "изменён", never its value. Actor and target names are snapshots,
+so entries stay readable after a user is renamed or deleted.
+
+Entries are written after the action succeeds and best-effort: if the audit
+insert fails the user's action stands and the failure is logged. Kept for
+365 days (pruned by the daily maintenance loop).
+`GET /api/audit` (admin) filters by `action` (exact, or a category such as
+`machine`), `actor_id`, `target_id`, `from`/`to`; paginated, total in
+`X-Total-Count`.
+
 ## Logging
 
 Structured JSON logs via `log/slog` (stdout). Logged: server start/stop,
@@ -262,6 +280,7 @@ handler and returns `500` instead of crashing the process.
 | GET | `/api/machines/{id}/scrap?limit=` | ✓ scoped | scrap log |
 | POST | `/api/machines/{id}/scrap` | ✓ scoped | `{count,reason?,occurredAt?}` log scrap |
 | DELETE | `/api/scrap/{id}` | manager/admin | delete a scrap record |
+| GET | `/api/audit?action=&actor_id=&target_id=&from=&to=&limit=&offset=` | admin | audit log, newest first (total in `X-Total-Count`) |
 | GET | `/api/notifications/telegram` | admin | Telegram status |
 | POST | `/api/notifications/telegram/test` | admin | send a test message |
 | GET | `/api/users` | manager/admin | users |

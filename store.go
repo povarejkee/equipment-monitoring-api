@@ -664,7 +664,7 @@ func (s *Store) AcknowledgeAlert(id, userID string) error {
 // is non-nil — only those on the given machines (an operator's own). A
 // non-nil empty slice acknowledges nothing, matching canAccessMachine's
 // fail-closed rule for an operator with no assigned machines.
-func (s *Store) AcknowledgeAllAlerts(userID string, machineIDs []string) error {
+func (s *Store) AcknowledgeAllAlerts(userID string, machineIDs []string) (int64, error) {
 	query := `UPDATE alerts SET acknowledged=true, acknowledged_by=$1, acknowledged_at=now()
 		WHERE acknowledged=false`
 	args := []interface{}{userID}
@@ -672,10 +672,11 @@ func (s *Store) AcknowledgeAllAlerts(userID string, machineIDs []string) error {
 		query += ` AND machine_id = ANY($2)`
 		args = append(args, machineIDs)
 	}
-	if _, err := s.pool.Exec(context.Background(), query, args...); err != nil {
-		return fmt.Errorf("acknowledge all alerts: %w", err)
+	tag, err := s.pool.Exec(context.Background(), query, args...)
+	if err != nil {
+		return 0, fmt.Errorf("acknowledge all alerts: %w", err)
 	}
-	return nil
+	return tag.RowsAffected(), nil
 }
 
 // Alert returns one alert by id, or pgx.ErrNoRows.

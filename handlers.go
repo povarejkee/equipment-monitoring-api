@@ -56,9 +56,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if !ok {
 		logger.Warn("failed login attempt", "email", req.Email, "ip", clientIP(r))
+		attempted := req.Email
+		if len(attempted) > 200 {
+			attempted = attempted[:200]
+		}
+		s.auditAs(r, nil, ActionLoginFailed, "user", "", attempted, map[string]interface{}{"email": attempted})
 		writeError(w, http.StatusUnauthorized, "Неверный email или пароль")
 		return
 	}
+	s.auditAs(r, user, ActionLogin, "user", user.ID, user.Name, nil)
 	writeJSON(w, http.StatusOK, LoginResponse{Token: token, User: *user})
 }
 
@@ -72,6 +78,9 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if u := userFromContext(r); u != nil {
+		s.audit(r, ActionLogout, "user", u.ID, u.Name, nil)
+	}
 	s.auth.Logout(bearerToken(r))
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -129,6 +138,7 @@ func (s *Server) handleUpdateMachineStatus(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "Некорректный запрос")
 		return
 	}
+	before, _ := s.store.Machine(id) // for the audit trail only
 	m, err := s.store.SetMachineStatus(id, req.Status, req.Reason)
 	if err != nil {
 		if errors.Is(err, errInvalidStatus) {
@@ -142,6 +152,14 @@ func (s *Server) handleUpdateMachineStatus(w http.ResponseWriter, r *http.Reques
 		writeDBError(w, "update machine status", err)
 		return
 	}
+	details := map[string]interface{}{"to": string(m.Status)}
+	if before != nil {
+		details["from"] = string(before.Status)
+	}
+	if req.Reason != "" {
+		details["reason"] = req.Reason
+	}
+	s.audit(r, ActionMachineStatus, "machine", m.ID, m.Name, details)
 	writeJSON(w, http.StatusOK, m)
 }
 
@@ -157,6 +175,7 @@ func (s *Server) handleUpdateMaintenanceSchedule(w http.ResponseWriter, r *http.
 		writeError(w, http.StatusBadRequest, "Некорректный запрос")
 		return
 	}
+	before, _ := s.store.Machine(id) // for the audit trail only
 	m, err := s.store.SetMaintenanceSchedule(id, req.NextMaintenanceAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -166,6 +185,11 @@ func (s *Server) handleUpdateMaintenanceSchedule(w http.ResponseWriter, r *http.
 		writeDBError(w, "update maintenance schedule", err)
 		return
 	}
+	details := map[string]interface{}{"to": timePtrString(m.NextMaintenanceAt)}
+	if before != nil {
+		details["from"] = timePtrString(before.NextMaintenanceAt)
+	}
+	s.audit(r, ActionMachineMaintenance, "machine", m.ID, m.Name, details)
 	writeJSON(w, http.StatusOK, m)
 }
 
@@ -295,6 +319,11 @@ func (s *Server) handleAcknowledgeAlert(w http.ResponseWriter, r *http.Request) 
 		writeDBError(w, "acknowledge alert", err)
 		return
 	}
+	if !alert.Acknowledged { // acknowledging an already-acknowledged alert changed nothing
+		s.audit(r, ActionAlertAcknowledge, "alert", alert.ID, alert.MachineName, map[string]interface{}{
+			"machineId": alert.MachineID, "metric": alert.MetricName, "severity": string(alert.Severity), "message": alert.Message,
+		})
+	}
 	alerts, err := s.visibleAlerts(user)
 	if err != nil {
 		writeDBError(w, "list alerts after acknowledge", err)
@@ -313,9 +342,13 @@ func (s *Server) handleAcknowledgeAll(w http.ResponseWriter, r *http.Request) {
 			scope = append([]string{}, user.AssignedMachines...)
 		}
 	}
-	if err := s.store.AcknowledgeAllAlerts(uid, scope); err != nil {
+	n, err := s.store.AcknowledgeAllAlerts(uid, scope)
+	if err != nil {
 		writeDBError(w, "acknowledge all alerts", err)
 		return
+	}
+	if n > 0 {
+		s.audit(r, ActionAlertAcknowledgeAll, "alert", "", "", map[string]interface{}{"count": n})
 	}
 	alerts, err := s.visibleAlerts(user)
 	if err != nil {
@@ -350,6 +383,14 @@ func (s *Server) handleUpdateThreshold(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Предупредительный порог не может быть выше критического")
 		return
 	}
+	var oldTh *AlertThreshold
+	if all, err := s.store.Thresholds(); err == nil { // for the audit trail only
+		for _, t := range all {
+			if t.Metric == req.Metric {
+				oldTh = t
+			}
+		}
+	}
 	if err := s.store.UpdateThreshold(req.Metric, req.WarningValue, req.CriticalValue); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "Метрика не найдена")
@@ -357,6 +398,21 @@ func (s *Server) handleUpdateThreshold(w http.ResponseWriter, r *http.Request) {
 		}
 		writeDBError(w, "update threshold", err)
 		return
+	}
+	{
+		details := map[string]interface{}{}
+		label := req.Metric
+		if oldTh != nil {
+			label = oldTh.Label
+			change(details, "warning", oldTh.WarningValue, req.WarningValue)
+			change(details, "critical", oldTh.CriticalValue, req.CriticalValue)
+		} else {
+			details["warning"] = req.WarningValue
+			details["critical"] = req.CriticalValue
+		}
+		if len(details) > 0 {
+			s.audit(r, ActionThresholdUpdate, "threshold", req.Metric, label, details)
+		}
 	}
 	thresholds, err := s.store.Thresholds()
 	if err != nil {
@@ -509,6 +565,9 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "Внутренняя ошибка сервера")
 		return
 	}
+	s.audit(r, ActionUserCreate, "user", created.ID, created.Name, map[string]interface{}{
+		"email": created.Email, "role": string(created.Role), "assignedMachines": created.AssignedMachines,
+	})
 	writeJSON(w, http.StatusCreated, created)
 }
 
@@ -548,6 +607,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		update.PasswordHash = &h
 	}
 
+	beforeUser, _ := s.store.userByID(id) // for the audit trail only
 	updated, err := s.store.UpdateUser(id, update)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -562,6 +622,17 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "Внутренняя ошибка сервера")
 		return
 	}
+	details := map[string]interface{}{}
+	if beforeUser != nil {
+		change(details, "name", beforeUser.Name, updated.Name)
+		change(details, "email", beforeUser.Email, updated.Email)
+		change(details, "role", string(beforeUser.Role), string(updated.Role))
+		change(details, "assignedMachines", beforeUser.AssignedMachines, updated.AssignedMachines)
+	}
+	if update.PasswordHash != nil {
+		details["password"] = "изменён" // never the value or the hash
+	}
+	s.audit(r, ActionUserUpdate, "user", updated.ID, updated.Name, details)
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -571,6 +642,7 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Нельзя удалить собственную учётную запись")
 		return
 	}
+	deleted, _ := s.store.userByID(id) // snapshot for the audit trail
 	if err := s.store.DeleteUser(id); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "Пользователь не найден")
@@ -580,6 +652,12 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "Внутренняя ошибка сервера")
 		return
 	}
+	name, details := id, map[string]interface{}{}
+	if deleted != nil {
+		name = deleted.Name
+		details["email"], details["role"] = deleted.Email, string(deleted.Role)
+	}
+	s.audit(r, ActionUserDelete, "user", id, name, details)
 	w.WriteHeader(http.StatusNoContent)
 }
 

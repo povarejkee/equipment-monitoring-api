@@ -259,6 +259,17 @@ func (s *Store) ScrapRecords(machineID string, limit int) ([]ScrapRecord, error)
 	return out, rows.Err()
 }
 
+// ScrapByID returns one scrap record, or pgx.ErrNoRows.
+func (s *Store) ScrapByID(id string) (*ScrapRecord, error) {
+	var r ScrapRecord
+	err := s.pool.QueryRow(context.Background(), `SELECT id, machine_id, count, reason, occurred_at FROM scrap_records WHERE id=$1`, id).
+		Scan(&r.ID, &r.MachineID, &r.Count, &r.Reason, &r.OccurredAt)
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
 // DeleteScrap removes one record; pgx.ErrNoRows if it doesn't exist.
 func (s *Store) DeleteScrap(id string) error {
 	tag, err := s.pool.Exec(context.Background(), `DELETE FROM scrap_records WHERE id=$1`, id)
@@ -378,6 +389,9 @@ func (s *Server) handleAddScrap(w http.ResponseWriter, r *http.Request) {
 	if user != nil {
 		rec.RecordedByName = user.Name
 	}
+	s.audit(r, ActionScrapAdd, "machine", id, machine.Name, map[string]interface{}{
+		"scrapId": rec.ID, "count": req.Count, "reason": reason,
+	})
 	writeJSON(w, http.StatusCreated, rec)
 }
 
@@ -402,6 +416,7 @@ func (s *Server) handleMachineScrap(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteScrap(w http.ResponseWriter, r *http.Request) {
+	removed, _ := s.store.ScrapByID(r.PathValue("id")) // snapshot for the audit trail
 	if err := s.store.DeleteScrap(r.PathValue("id")); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "Запись не найдена")
@@ -410,6 +425,17 @@ func (s *Server) handleDeleteScrap(w http.ResponseWriter, r *http.Request) {
 		writeDBError(w, "delete scrap", err)
 		return
 	}
+	details := map[string]interface{}{"scrapId": r.PathValue("id")}
+	machineID, machineName := "", ""
+	if removed != nil {
+		details["count"], details["reason"] = removed.Count, removed.Reason
+		details["occurredAt"] = removed.OccurredAt.UTC().Format(time.RFC3339)
+		machineID = removed.MachineID
+		if m, err := s.store.Machine(machineID); err == nil && m != nil {
+			machineName = m.Name
+		}
+	}
+	s.audit(r, ActionScrapDelete, "machine", machineID, machineName, details)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -427,6 +453,7 @@ func (s *Server) handleUpdateRatedOutput(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "Номинальная выработка должна быть больше 0 и не больше 1000 дет./ч")
 		return
 	}
+	before, _ := s.store.Machine(r.PathValue("id")) // for the audit trail only
 	m, err := s.store.SetRatedOutput(r.PathValue("id"), req.RatedOutput)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -436,5 +463,10 @@ func (s *Server) handleUpdateRatedOutput(w http.ResponseWriter, r *http.Request)
 		writeDBError(w, "update rated output", err)
 		return
 	}
+	details := map[string]interface{}{"to": m.RatedOutput}
+	if before != nil {
+		details["from"] = before.RatedOutput
+	}
+	s.audit(r, ActionMachineRatedOutput, "machine", m.ID, m.Name, details)
 	writeJSON(w, http.StatusOK, m)
 }

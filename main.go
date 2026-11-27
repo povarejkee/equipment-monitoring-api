@@ -99,6 +99,11 @@ func main() {
 			} else if n > 0 {
 				logger.Info("pruned metric_history", "rows", n)
 			}
+			if n, err := store.PruneAuditLog(mctx); err != nil {
+				logger.Error("prune audit log failed", "error", err)
+			} else if n > 0 {
+				logger.Info("pruned audit log", "rows", n)
+			}
 			if n, err := auth.PruneExpiredSessions(mctx); err != nil {
 				logger.Error("prune expired sessions failed", "error", err)
 			} else if n > 0 {
@@ -145,6 +150,7 @@ func main() {
 	mux.HandleFunc("GET /api/reports/shifts", srv.authMiddleware(srv.handleShiftReport))
 	mux.HandleFunc("GET /api/notifications/telegram", srv.authMiddleware(requireRole(RoleAdmin, srv.handleTelegramStatus)))
 	mux.HandleFunc("POST /api/notifications/telegram/test", srv.authMiddleware(requireRole(RoleAdmin, srv.handleTelegramTest)))
+	mux.HandleFunc("GET /api/audit", srv.authMiddleware(requireRole(RoleAdmin, srv.handleAuditLog)))
 	mux.HandleFunc("GET /api/oee", srv.authMiddleware(srv.handleOEEReport))
 	mux.HandleFunc("GET /api/machines/{id}/scrap", srv.authMiddleware(srv.handleMachineScrap))
 	mux.HandleFunc("POST /api/machines/{id}/scrap", srv.authMiddleware(srv.handleAddScrap))

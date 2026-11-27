@@ -61,7 +61,7 @@ func main() {
 	defer tx.Rollback(ctx)
 
 	if _, err := tx.Exec(ctx,
-		`TRUNCATE users, machines, alerts, error_log, metric_history, downtimes, thresholds, scrap_records RESTART IDENTITY CASCADE`,
+		`TRUNCATE users, machines, alerts, error_log, metric_history, downtimes, thresholds, scrap_records, audit_log RESTART IDENTITY CASCADE`,
 	); err != nil {
 		fmt.Fprintf(os.Stderr, "truncate: %v\n", err)
 		os.Exit(1)
