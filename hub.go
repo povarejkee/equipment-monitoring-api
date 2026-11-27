@@ -78,15 +78,20 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request, initial []*Machin
 	}
 	c := &client{conn: conn, send: make(chan []byte, sendBuffer)}
 
-	h.mu.Lock()
-	h.clients[c] = true
-	h.mu.Unlock()
-
 	// Queue the initial snapshot rather than writing it here — writePump
-	// owns the connection's write side.
+	// owns the connection's write side. This must happen BEFORE the client
+	// is registered: once it is in h.clients, Broadcast may judge it slow
+	// (its buffer fills while writePump hasn't started) and remove() closes
+	// c.send, and a send after that is a "send on closed channel" panic.
+	// Unregistered, nothing else can touch the channel, and the buffer is
+	// empty so this never blocks.
 	if data, err := json.Marshal(wsMessage{Topic: "machines", Payload: initial}); err == nil {
 		c.send <- data
 	}
+
+	h.mu.Lock()
+	h.clients[c] = true
+	h.mu.Unlock()
 
 	go h.writePump(c)
 	go h.readPump(c)

@@ -135,3 +135,47 @@ func TestHub_RemoveIsIdempotent(t *testing.T) {
 	}
 	t.Fatal("client was not unregistered after the peer disconnected")
 }
+
+// A heavier version of the race above: with hundreds of clients connecting
+// while broadcasts run flat out, a client whose snapshot was queued after it
+// was registered is dropped as "slow" mid-handshake with near certainty.
+func TestHub_ManyConnectsDuringABroadcastStorm(t *testing.T) {
+	h := NewHub()
+	srv, wsURL := dialTestHub(t, h)
+	defer srv.Close()
+
+	stop := make(chan struct{})
+	var broadcasters sync.WaitGroup
+	for b := 0; b < 4; b++ {
+		broadcasters.Add(1)
+		go func() {
+			defer broadcasters.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					h.Broadcast("machines", []*Machine{{ID: "m1", Name: "ЧПУ-01"}})
+				}
+			}
+		}()
+	}
+
+	var clients sync.WaitGroup
+	for i := 0; i < 300; i++ {
+		clients.Add(1)
+		go func() {
+			defer clients.Done()
+			conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_, _, _ = conn.ReadMessage()
+		}()
+	}
+	clients.Wait()
+	close(stop)
+	broadcasters.Wait()
+}
