@@ -62,22 +62,6 @@ func TestOEEAggregation_IsWeightedByRunTimeNotAnAverageOfPercentages(t *testing.
 	near(t, "weighted performance", total.figures().Performance, 89.2)
 }
 
-func TestOEEDays_SkipsFutureAndClipsToday(t *testing.T) {
-	loc := time.UTC
-	from := time.Date(2026, 10, 5, 0, 0, 0, 0, loc)
-	to := time.Date(2026, 10, 8, 0, 0, 0, 0, loc)
-	now := time.Date(2026, 10, 6, 12, 0, 0, 0, loc)
-
-	days := oeeDays(from, to, loc, now)
-
-	if len(days) != 2 {
-		t.Fatalf("got %d days, want 2 (the 5th and the part-elapsed 6th)", len(days))
-	}
-	if !days[1].to.Equal(now) {
-		t.Errorf("today's window ends %v, want clipped to now %v", days[1].to, now)
-	}
-}
-
 func seedOEEMachine(t *testing.T, id, name string, rated float64) {
 	t.Helper()
 	mustExecTest(t, testPool, `INSERT INTO machines

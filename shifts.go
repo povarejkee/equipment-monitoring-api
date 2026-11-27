@@ -147,16 +147,16 @@ func (s *Store) GenerateShiftReport(fromDay, toDay time.Time, machines []*Machin
 	// arithmetic shiftWindows uses (hour-of-day in the plant's timezone).
 	type metricAgg struct {
 		output, loadSum float64
-		samples         int
+		samples         int64
 	}
 	metrics := make(map[shiftKey]*metricAgg)
 	rows, err := s.pool.Query(ctx, `
 		SELECT machine_id,
-			(timestamp AT TIME ZONE $4)::date AS day,
-			floor(extract(hour FROM (timestamp AT TIME ZONE $4)) / 8)::int AS shift_idx,
-			COALESCE(SUM(output), 0), COALESCE(SUM(load), 0), COUNT(*)
-		FROM metric_history
-		WHERE machine_id = ANY($1) AND timestamp >= $2 AND timestamp < $3
+			("timestamp" AT TIME ZONE $4)::date AS day,
+			floor(extract(hour FROM ("timestamp" AT TIME ZONE $4)) / 8)::int AS shift_idx,
+			COALESCE(SUM(output_sum), 0), COALESCE(SUM(load_sum), 0), COALESCE(SUM(samples), 0)::bigint
+		FROM metric_samples
+		WHERE machine_id = ANY($1) AND "timestamp" >= $2 AND "timestamp" < $3
 		GROUP BY machine_id, day, shift_idx`, ids, rangeFrom, rangeTo, loc.String())
 	if err != nil {
 		return ShiftReport{}, fmt.Errorf("shift report metrics: %w", err)
@@ -253,31 +253,36 @@ func (s *Store) GenerateShiftReport(fromDay, toDay time.Time, machines []*Machin
 		}
 		windowMinutes := w.to.Sub(w.from).Minutes()
 		var loadSum float64
-		var samples int
-		var downTotal float64
+		var samples int64
+		var downTotal, rowProduced float64
 		for _, m := range machines {
 			k := shiftKey{m.ID, wi}
 			mr := ShiftMachineRow{MachineID: m.ID, MachineName: m.Name, ErrorCount: errCounts[k]}
+			down := math.Min(downMinutes[k], windowMinutes)
+			var produced float64
 			if a := metrics[k]; a != nil {
-				mr.TotalOutput = math.Round(a.output)
+				// output samples are a rate (parts/hour): parts made =
+				// mean rate × running hours (see producedParts).
+				produced = producedParts(a.output, a.samples, windowMinutes, down)
+				mr.TotalOutput = math.Round(produced)
 				if a.samples > 0 {
 					mr.AvgLoad = round1(a.loadSum / float64(a.samples))
 				}
 				loadSum += a.loadSum
 				samples += a.samples
 			}
-			down := math.Min(downMinutes[k], windowMinutes)
 			mr.DowntimeHours = round1(down / 60)
 			mr.UptimePercent = 100
 			if windowMinutes > 0 {
 				mr.UptimePercent = round1(clamp(100*(1-down/windowMinutes), 0, 100))
 			}
 			downTotal += down
-			row.TotalOutput += mr.TotalOutput
+			rowProduced += produced
 			row.ErrorCount += mr.ErrorCount
 			row.Machines = append(row.Machines, mr)
 		}
 		sort.Slice(row.Machines, func(i, j int) bool { return row.Machines[i].MachineName < row.Machines[j].MachineName })
+		row.TotalOutput = math.Round(rowProduced)
 		row.DowntimeHours = round1(downTotal / 60)
 		row.UptimePercent = 100
 		if fleetMinutes := windowMinutes * float64(len(machines)); fleetMinutes > 0 {

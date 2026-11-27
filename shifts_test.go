@@ -77,8 +77,10 @@ func TestGenerateShiftReport_AggregatesPerShiftAndSplitsDowntimeAtBoundary(t *te
 	}
 	night, dayShift, evening := rep.Shifts[0], rep.Shifts[1], rep.Shifts[2]
 
-	if night.TotalOutput != 10 || dayShift.TotalOutput != 50 || evening.TotalOutput != 5 {
-		t.Errorf("output per shift = %v/%v/%v, want 10/50/5", night.TotalOutput, dayShift.TotalOutput, evening.TotalOutput)
+	// Output is a rate: mean rate × running hours. Night: 10/h × 7 h (1 h
+	// down) = 70; day: mean(20,30)=25/h × 7 h = 175; evening: 5/h × 8 h = 40.
+	if night.TotalOutput != 70 || dayShift.TotalOutput != 175 || evening.TotalOutput != 40 {
+		t.Errorf("output per shift = %v/%v/%v, want 70/175/40", night.TotalOutput, dayShift.TotalOutput, evening.TotalOutput)
 	}
 	if night.DowntimeHours != 1 || dayShift.DowntimeHours != 1 || evening.DowntimeHours != 0 {
 		t.Errorf("downtime per shift = %v/%v/%v, want 1/1/0 (2h downtime split at the 08:00 boundary)",
@@ -200,8 +202,9 @@ func TestGenerateShiftReport_BucketsByPlantWallClockNotUTC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateShiftReport: %v", err)
 	}
-	if rep.Shifts[0].TotalOutput != 0 || rep.Shifts[1].TotalOutput != 42 {
-		t.Errorf("night/day output = %v/%v, want 0/42 (08:30 MSK belongs to the day shift)",
+	// 42 parts/h over the 8-hour day shift = 336; the night shift has no samples.
+	if rep.Shifts[0].TotalOutput != 0 || rep.Shifts[1].TotalOutput != 336 {
+		t.Errorf("night/day output = %v/%v, want 0/336 (08:30 MSK belongs to the day shift)",
 			rep.Shifts[0].TotalOutput, rep.Shifts[1].TotalOutput)
 	}
 }

@@ -134,7 +134,7 @@ type oeeCell struct {
 	windowMin float64
 	downMin   float64
 	outSum    float64
-	samples   int
+	samples   int64
 	scrap     float64
 }
 
@@ -146,55 +146,30 @@ func (c oeeCell) acc(rated float64) oeeAcc {
 	if running < 0 {
 		running = 0
 	}
-	hours := running / 60
-	produced := 0.0
-	if c.samples > 0 {
-		produced = c.outSum / float64(c.samples) * hours
-	}
 	return oeeAcc{
 		windowMin:  c.windowMin,
 		downMin:    minFloat(c.downMin, c.windowMin),
-		producedPt: produced,
-		idealPt:    rated * hours,
+		producedPt: producedParts(c.outSum, c.samples, c.windowMin, c.downMin),
+		idealPt:    rated * running / 60,
 		scrapPt:    c.scrap,
 	}
 }
 
-type oeeDay struct {
-	date     string
-	from, to time.Time
-}
-
-// oeeDays lists the days of [fromDay, toDay] that have started by now,
-// the current one clipped to now.
-func oeeDays(fromDay, toDay time.Time, loc *time.Location, now time.Time) []oeeDay {
-	var out []oeeDay
-	for day := fromDay; !day.After(toDay); day = day.AddDate(0, 0, 1) {
-		start := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, loc)
-		end := time.Date(day.Year(), day.Month(), day.Day()+1, 0, 0, 0, 0, loc)
-		if !start.Before(now) {
-			continue
-		}
-		if end.After(now) {
-			end = now
-		}
-		out = append(out, oeeDay{date: day.Format("2006-01-02"), from: start, to: end})
-	}
-	return out
-}
-
+// GenerateOEEReport computes OEE over the inclusive day range. The raw
+// quantities come from per-shift cells (loadShiftCells) and are summed
+// before any ratio is taken: per machine, per day and fleet-wide.
 func (s *Store) GenerateOEEReport(fromDay, toDay time.Time, machines []*Machine, loc *time.Location, now time.Time) (OEEReport, error) {
 	ctx := context.Background()
-	days := oeeDays(fromDay, toDay, loc, now)
+	windows := shiftWindows(fromDay, toDay, loc, now)
 	report := OEEReport{
 		GeneratedAt: now,
 		DateFrom:    fromDay.Format("2006-01-02"),
 		DateTo:      toDay.Format("2006-01-02"),
 		Timezone:    loc.String(),
-		Days:        make([]OEEDayPoint, 0, len(days)),
+		Days:        make([]OEEDayPoint, 0),
 		Machines:    make([]OEEMachineRow, 0, len(machines)),
 	}
-	if len(days) == 0 || len(machines) == 0 {
+	if len(windows) == 0 || len(machines) == 0 {
 		report.Summary = oeeAcc{}.figures()
 		return report, nil
 	}
@@ -203,109 +178,30 @@ func (s *Store) GenerateOEEReport(fromDay, toDay time.Time, machines []*Machine,
 	for i, m := range machines {
 		ids[i] = m.ID
 	}
-	rangeFrom, rangeTo := days[0].from, days[len(days)-1].to
-	dayIdx := make(map[string]int, len(days))
-	for i, d := range days {
-		dayIdx[d.date] = i
-	}
-	cells := make(map[string][]oeeCell, len(machines))
-	for _, m := range machines {
-		row := make([]oeeCell, len(days))
-		for i, d := range days {
-			row[i].windowMin = d.to.Sub(d.from).Minutes()
-		}
-		cells[m.ID] = row
+	cells, err := s.loadShiftCells(ctx, ids, windows, loc, now)
+	if err != nil {
+		return OEEReport{}, fmt.Errorf("oee: %w", err)
 	}
 
-	rows, err := s.pool.Query(ctx, `
-		SELECT machine_id, (timestamp AT TIME ZONE $4)::date, COALESCE(SUM(output), 0), COUNT(*)
-		FROM metric_history
-		WHERE machine_id = ANY($1) AND timestamp >= $2 AND timestamp < $3
-		GROUP BY machine_id, 2`, ids, rangeFrom, rangeTo, loc.String())
-	if err != nil {
-		return OEEReport{}, fmt.Errorf("oee metrics: %w", err)
-	}
-	for rows.Next() {
-		var id string
-		var day time.Time
-		var sum float64
-		var n int
-		if err := rows.Scan(&id, &day, &sum, &n); err != nil {
-			rows.Close()
-			return OEEReport{}, fmt.Errorf("scan oee metrics: %w", err)
+	var dayDates []string
+	dayOf := make([]int, len(windows)) // window index -> day index
+	for i, w := range windows {
+		if len(dayDates) == 0 || dayDates[len(dayDates)-1] != w.date {
+			dayDates = append(dayDates, w.date)
 		}
-		if i, ok := dayIdx[day.Format("2006-01-02")]; ok {
-			c := &cells[id][i]
-			c.outSum, c.samples = sum, n
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return OEEReport{}, fmt.Errorf("oee metrics rows: %w", err)
-	}
-
-	srows, err := s.pool.Query(ctx, `
-		SELECT machine_id, (occurred_at AT TIME ZONE $4)::date, COALESCE(SUM(count), 0)
-		FROM scrap_records
-		WHERE machine_id = ANY($1) AND occurred_at >= $2 AND occurred_at < $3
-		GROUP BY machine_id, 2`, ids, rangeFrom, rangeTo, loc.String())
-	if err != nil {
-		return OEEReport{}, fmt.Errorf("oee scrap: %w", err)
-	}
-	for srows.Next() {
-		var id string
-		var day time.Time
-		var n int64
-		if err := srows.Scan(&id, &day, &n); err != nil {
-			srows.Close()
-			return OEEReport{}, fmt.Errorf("scan oee scrap: %w", err)
-		}
-		if i, ok := dayIdx[day.Format("2006-01-02")]; ok {
-			cells[id][i].scrap = float64(n)
-		}
-	}
-	srows.Close()
-	if err := srows.Err(); err != nil {
-		return OEEReport{}, fmt.Errorf("oee scrap rows: %w", err)
-	}
-
-	drows, err := s.pool.Query(ctx, `SELECT machine_id, start_time, end_time FROM downtimes
-		WHERE machine_id = ANY($1) AND start_time < $3 AND (end_time IS NULL OR end_time > $2)`,
-		ids, rangeFrom, rangeTo)
-	if err != nil {
-		return OEEReport{}, fmt.Errorf("oee downtimes: %w", err)
-	}
-	for drows.Next() {
-		var id string
-		var start time.Time
-		var end *time.Time
-		if err := drows.Scan(&id, &start, &end); err != nil {
-			drows.Close()
-			return OEEReport{}, fmt.Errorf("scan oee downtimes: %w", err)
-		}
-		endAt := now // still-open downtime runs until now
-		if end != nil {
-			endAt = *end
-		}
-		for i, d := range days {
-			cells[id][i].downMin += overlapMinutes([]downtimeInterval{{start, endAt}}, d.from, d.to)
-		}
-	}
-	drows.Close()
-	if err := drows.Err(); err != nil {
-		return OEEReport{}, fmt.Errorf("oee downtimes rows: %w", err)
+		dayOf[i] = len(dayDates) - 1
 	}
 
 	var total oeeAcc
-	dayAccs := make([]oeeAcc, len(days))
+	dayAccs := make([]oeeAcc, len(dayDates))
 	for _, m := range machines {
 		var macc oeeAcc
 		var outSum float64
-		var samples int
+		var samples int64
 		for i, c := range cells[m.ID] {
 			a := c.acc(m.RatedOutput)
 			macc.add(a)
-			dayAccs[i].add(a)
+			dayAccs[dayOf[i]].add(a)
 			outSum += c.outSum
 			samples += c.samples
 		}
@@ -319,8 +215,8 @@ func (s *Store) GenerateOEEReport(fromDay, toDay time.Time, machines []*Machine,
 	// Worst first: the point of the report is to find where output is lost.
 	sort.SliceStable(report.Machines, func(i, j int) bool { return report.Machines[i].OEE < report.Machines[j].OEE })
 	report.Summary = total.figures()
-	for i, d := range days {
-		report.Days = append(report.Days, OEEDayPoint{Date: d.date, OEEFigures: dayAccs[i].figures()})
+	for i, d := range dayDates {
+		report.Days = append(report.Days, OEEDayPoint{Date: d, OEEFigures: dayAccs[i].figures()})
 	}
 	return report, nil
 }

@@ -433,11 +433,20 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 		}
 		p.MachineIDs = allowed
 	}
-	report, err := s.store.GenerateReport(p)
+	loc := shiftLocation()
+	from, to, err := reportWindow(p.DateFrom, p.DateTo, loc)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "Некорректный период отчёта: "+err.Error())
+		return
+	}
+	requested := p
+	p.DateFrom, p.DateTo = from, to
+	report, err := s.store.GenerateReport(p, time.Now())
 	if err != nil {
 		writeDBError(w, "generate report", err)
 		return
 	}
+	report.Params = requested // echo the dates as the client asked for them
 	writeJSON(w, http.StatusOK, report)
 }
 
