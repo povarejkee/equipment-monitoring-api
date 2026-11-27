@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+# A newer push to the same branch makes an in-flight run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    # Same major version as production (Render) and local dev. The tests need
+    # a real database: they exercise SQL, transactions and locking, and skip
+    # silently without TEST_DATABASE_URL — so CI must always provide one.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: equipment_monitoring
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      TEST_DATABASE_URL: postgres://postgres:ci@localhost:5432/equipment_monitoring?sslmode=disable
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Formatting (gofmt)
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "These files are not gofmt-formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      # -race: the hub, store and notifier are concurrent code, and a data
+      # race has already been found (and fixed) this way.
+      - name: Test (with the race detector, against Postgres)
+        run: go test -race -count=1 ./...
+
+      # Fail rather than skip: a run where every DB test was silently
+      # skipped would look green and prove nothing.
+      - name: Confirm the database tests actually ran
+        run: |
+          out="$(go test -count=1 -run 'TestGenerateReport_OutputDoesNotDependOnSampleDensity|TestTick_RaisesOneAnomalyAlertAndNotifies|TestAudit_RoundTripKeepsDetailsAndAnonymousActors' -v ./... 2>&1)"
+          echo "$out"
+          echo "$out" | grep -q -- '--- PASS: TestGenerateReport_OutputDoesNotDependOnSampleDensity' || { echo "DB tests were skipped"; exit 1; }
+          if echo "$out" | grep -q -- '--- SKIP'; then echo "DB tests were skipped"; exit 1; fi
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # The image Render builds: catches a Dockerfile / go.mod / embed problem
+      # that `go build` on the runner would not.
+      - name: Build the production image
+        run: docker build -t equipment-monitoring-api:ci .
